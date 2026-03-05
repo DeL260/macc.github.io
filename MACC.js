@@ -1,17 +1,30 @@
 class MACCWidget extends HTMLElement {
+
     constructor() {
         super();
+
+        // Shadow DOM
         this._shadow = this.attachShadow({ mode: "open" });
 
+        // Chart container
         this.container = document.createElement("div");
         this.container.style.width = "100%";
         this.container.style.height = "100%";
-        this.container.id = "maccPlot";
         this._shadow.appendChild(this.container);
 
-        // ---------------------------------------------
-        // BUILT-IN TEST DATA (your Shiny default dataset)
-        // ---------------------------------------------
+        // Default widget properties
+        this.props = {
+            targetYear: 2030,
+            carbonPrice: 50,
+            discountRate: 0.07,
+            budget: 1000000000,
+            abatementTarget: 60000,
+            selectionMode: "budget"
+        };
+
+        // -------------------------------------------------
+        // Built-in test data (from your R/Shiny application)
+        // -------------------------------------------------
         this.data = [
             { Project_Name:"LED Lighting Retrofit", Status:"Committed", Category:"Energy", Region:"UK", Start_Year:2025, End_Year:2035, Abatement_Annual_tCO2e:850, Capex:180000, Opex_Annual:-45000 },
             { Project_Name:"Solar PV - Site A", Status:"Committed", Category:"Energy", Region:"UK", Start_Year:2025, End_Year:2035, Abatement_Annual_tCO2e:2200, Capex:1500000, Opex_Annual:-120000 },
@@ -34,167 +47,185 @@ class MACCWidget extends HTMLElement {
             { Project_Name:"Nature-based Offsets", Status:"Candidate", Category:"Carbon Removal", Region:"UK", Start_Year:2026, End_Year:2035, Abatement_Annual_tCO2e:2800, Capex:400000, Opex_Annual:-50000 },
             { Project_Name:"Hydrogen Trials", Status:"Candidate", Category:"Energy", Region:"UK", Start_Year:2028, End_Year:2035, Abatement_Annual_tCO2e:420, Capex:2800000, Opex_Annual:120000 }
         ];
-
-        this.props = {
-            carbonPrice: 50,
-            abatementTarget: 60000,
-            discountRate: 0.07
-        };
-
-        this._plotlyLoaded = false;
     }
 
-    async connectedCallback() {
-        await this._loadPlotly();
-        this._render();
-    }
-
-    async _loadPlotly() {
-        if (this._plotlyLoaded) return;
-
-        await new Promise(resolve => {
-            const script = document.createElement("script");
-            script.src = "https://cdn.plot.ly/plotly-2.29.1.min.js";
-            script.onload = resolve;
-            this._shadow.appendChild(script);
-        });
-
-        this._plotlyLoaded = true;
-    }
-
-    // ------------------------
-    // SAC → widget data input
-    // ------------------------
+    //----------------------------------------------------------------------
+    // Data binding from SAC
+    //----------------------------------------------------------------------
     set dataBindings(binding) {
         if (!binding || !binding.data) return;
 
-        // Override internal test data
-        this.data = binding.data.map(r => ({
-            Project_Name: r.Project_Name,
-            Status: r.Status,
-            Category: r.Category,
-            Region: r.Region,
-            Start_Year: Number(r.Start_Year),
-            End_Year: Number(r.End_Year),
-            Abatement_Annual_tCO2e: Number(r.Abatement_Annual_tCO2e),
-            Capex: Number(r.Capex),
-            Opex_Annual: Number(r.Opex_Annual)
+        this.data = binding.data.map(row => ({
+            Project_Name: row.Project_Name,
+            Status: row.Status,
+            Category: row.Category,
+            Region: row.Region,
+            Start_Year: Number(row.Start_Year),
+            End_Year: Number(row.End_Year),
+            Abatement_Annual_tCO2e: Number(row.Abatement_Annual_tCO2e),
+            Capex: Number(row.Capex),
+            Opex_Annual: Number(row.Opex_Annual)
         }));
 
-        if (this._plotlyLoaded) this._render();
+        this._render();
     }
 
-    set carbonPrice(v) { this.props.carbonPrice = v; }
-    set abatementTarget(v) { this.props.abatementTarget = v; }
-    set discountRate(v) { this.props.discountRate = v; }
+    //----------------------------------------------------------------------
+    // Property setters (SAC Inspector Panel)
+    //----------------------------------------------------------------------
+    set targetYear(v)      { this.props.targetYear = Number(v); this._render(); }
+    set carbonPrice(v)     { this.props.carbonPrice = Number(v); this._render(); }
+    set discountRate(v)    { this.props.discountRate = Number(v); this._render(); }
+    set budget(v)          { this.props.budget = Number(v); this._render(); }
+    set abatementTarget(v) { this.props.abatementTarget = Number(v); this._render(); }
+    set selectionMode(v)   { this.props.selectionMode = v; this._render(); }
+    set width(v)           { this.container.style.width  = v + "px"; this._render(); }
+    set height(v)          { this.container.style.height = v + "px"; this._render(); }
 
-    // -------------------------
-    // CALCULATION FUNCTIONS
-    // (same as previous version)
-    // -------------------------
+    //----------------------------------------------------------------------
+    // Core MACC calculations (ported 1:1 from your R code)
+    //----------------------------------------------------------------------
     calcMetrics(df, targetYear, discountRate) {
-        return df.map(r => {
-            let end = Math.min(r.End_Year, targetYear);
-            let years = Math.max(0, end - r.Start_Year + 1);
-            let abate = r.Abatement_Annual_tCO2e * years;
+        return df.map(row => {
+            const endY = Math.min(row.End_Year, targetYear);
+            const years = Math.max(0, endY - row.Start_Year + 1);
+            const abate = row.Abatement_Annual_tCO2e * years;
 
-            let rDisc = discountRate;
-            let npvOpex = years === 0 ? 0 :
-                (rDisc === 0 ? r.Opex_Annual * years :
-                    r.Opex_Annual * (1 - Math.pow(1 + rDisc, -years)) / rDisc);
+            const r = discountRate;
+            const opexNPV =
+                years === 0
+                    ? 0
+                    : (r === 0
+                        ? row.Opex_Annual * years
+                        : row.Opex_Annual * (1 - Math.pow(1 + r, -years)) / r);
 
-            let totalCost = r.Capex + npvOpex;
-            let mac = totalCost / Math.max(abate, 1e-9);
+            const totalCost = row.Capex + opexNPV;
+            const mac = totalCost / Math.max(abate, 1e-9);
 
-            return { ...r, Years: years, Abate_to_Target: abate, NPV_TotalCost: totalCost, MAC: mac };
+            return { ...row, Years: years, Abate_to_Target: abate, NPV_TotalCost: totalCost, MAC: mac };
         });
     }
 
-    selectGreedy(df) {
-        let sorted = df.sort((a,b)=> a.MAC - b.MAC);
+    selectGreedy(df, budget, abateReq, mode) {
+        const sorted = df.slice().sort((a,b) => a.MAC - b.MAC);
         let cost = 0;
         let abate = 0;
 
-        return sorted.map(r => {
-            let nextC = cost + r.NPV_TotalCost;
-            let nextA = abate + r.Abate_to_Target;
+        return sorted.map(row => {
+            const newCost = cost + row.NPV_TotalCost;
+            const newAbate = abate + row.Abate_to_Target;
 
-            let selected = nextC <= 999999999;
-            if (selected) {
-                cost = nextC;
-                abate = nextA;
+            let selected = false;
+            if (mode === "budget" && newCost <= budget) {
+                selected = true;
+                cost = newCost;
+                abate = newAbate;
+            }
+            if (mode === "abatement" && abate < abateReq) {
+                selected = true;
+                cost = newCost;
+                abate = newAbate;
             }
 
-            return { ...r, Selected: selected };
+            return { ...row, Selected: selected };
         });
     }
 
     addGeometry(df) {
+        const sorted = df.slice().sort((a,b) => a.MAC - b.MAC);
         let cum = 0;
-        return df.map(r => {
-            let start = cum;
-            let end = cum + r.Abate_to_Target;
+
+        return sorted.map(row => {
+            const start = cum;
+            const end = cum + row.Abate_to_Target;
             cum = end;
-
-            return { ...r, CumStart: start, CumEnd: end };
+            return { ...row, CumStart: start, CumEnd: end };
         });
     }
 
-    macColor(vals) {
-        let min = Math.min(...vals);
-        let max = Math.max(...vals);
-        let range = max - min;
+    colourScale(macArr) {
+        const min = Math.min(...macArr);
+        const max = Math.max(...macArr);
+        const range = max - min;
 
-        return vals.map(v => {
-            if (range === 0) return "rgba(74,222,128,0.85)";
-            let t = (v - min) / range;
-            t = Math.max(0, Math.min(1,t));
+        return macArr.map(m => {
+            if (!isFinite(m) || range === 0) return "rgba(74,222,128,0.85)";
+            let t = (m - min) / range;
+            t = Math.max(0, Math.min(1, t));
 
-            let R = t < 0.5 ? 74 + (251-74)*(t/0.5) : 251 + (239-251)*((t-0.5)/0.5);
-            let G = t < 0.5 ? 222 + (191-222)*(t/0.5) : 191 + (68-191)*((t-0.5)/0.5);
-            let B = t < 0.5 ? 128 + (36-128)*(t/0.5) : 36 + (68-36)*((t-0.5)/0.5);
+            const r = t < 0.5 ? 74 + (251-74)*(t/0.5) : 251 + (239-251)*((t-0.5)/0.5);
+            const g = t < 0.5 ? 222 + (191-222)*(t/0.5) : 191 + (68-191)*((t-0.5)/0.5);
+            const b = t < 0.5 ? 128 + (36-128)*(t/0.5) : 36 + (68-36)*((t-0.5)/0.5);
 
-            return `rgba(${Math.round(R)},${Math.round(G)},${Math.round(B)},0.85)`;
+            return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},0.85)`;
         });
     }
 
-    // -------------------------
-    // RENDER PLOT
-    // -------------------------
+    //----------------------------------------------------------------------
+    // Render MACC curve using Plotly
+    //----------------------------------------------------------------------
     _render() {
-        let df = this.calcMetrics(this.data, 2030, this.props.discountRate);
-        df = this.selectGreedy(df);
+        const Plotly = this._shadow.ownerDocument.defaultView.Plotly || window.Plotly;
+        if (!Plotly) { setTimeout(() => this._render(), 50); return; }
+
+        let df = this.calcMetrics(this.data, this.props.targetYear, this.props.discountRate);
+        df = this.selectGreedy(df, this.props.budget, this.props.abatementTarget, this.props.selectionMode);
         df = this.addGeometry(df);
 
-        let colours = this.macColor(df.map(d => d.MAC));
-        let xMax = Math.max(...df.map(d => d.CumEnd));
+        const colours = this.colourScale(df.map(d => d.MAC));
+        const xMax = Math.max(...df.map(d => d.CumEnd), 0);
 
-        let traces = df.map((r, i) => ({
-            x: [r.CumStart, r.CumEnd, r.CumEnd, r.CumStart, r.CumStart],
-            y: [0, 0, r.MAC, r.MAC, 0],
+        const traces = df.map((row,i) => ({
+            x: [row.CumStart, row.CumEnd, row.CumEnd, row.CumStart, row.CumStart],
+            y: [0,0,row.MAC,row.MAC,0],
             type: "scatter",
             mode: "lines",
             fill: "toself",
             fillcolor: colours[i],
-            hoverinfo: "text",
-            text: `${r.Project_Name}<br>MAC: £${r.MAC.toFixed(2)}`,
             line: {
-                color: r.Status === "Committed"
-                    ? "rgba(15,23,42,0.9)"
-                    : "rgba(15,23,42,0.3)",
-                width: r.Status === "Committed" ? 2 : 1
+                color: row.Status === "Committed" ? "rgba(15,23,42,0.9)" : "rgba(15,23,42,0.3)",
+                width: row.Status === "Committed" ? 2 : 1
             },
+            hoverinfo: "text",
+            text: `<b>${row.Project_Name}</b><br>MAC: £${row.MAC.toFixed(2)}`,
             showlegend: false
         }));
 
-        Plotly.newPlot(this.container, traces, {
-            hovermode: "closest",
-            xaxis: { title: "Cumulative Abatement (tCO2e)" },
-            yaxis: { title: "MAC (£/tCO2e)" },
-            paper_bgcolor: "white",
-            plot_bgcolor: "#f8fafc"
-        });
+        if (this.props.abatementTarget > 0) {
+            traces.push({
+                x: [this.props.abatementTarget, this.props.abatementTarget],
+                y: [-9999, 9999],
+                type: "scatter",
+                mode: "lines",
+                name: "Target",
+                line: { color: "#1e293b", width: 2, dash: "dash" }
+            });
+        }
+
+        if (this.props.carbonPrice > 0) {
+            traces.push({
+                x: [0, xMax],
+                y: [this.props.carbonPrice, this.props.carbonPrice],
+                type: "scatter",
+                mode: "lines",
+                name: "Carbon Price",
+                line: { color:"#6366f1", width:2, dash:"dash" }
+            });
+        }
+
+        const layout = {
+            xaxis:{ title:"Cumulative Abatement (tCO₂e)" },
+            yaxis:{ title:"MAC (£/tCO₂e)" },
+            hovermode:"closest",
+            paper_bgcolor:"white",
+            plot_bgcolor:"#f8fafc",
+            margin:{ l:70, r:20, t:10, b:60 }
+        };
+
+        this.container.innerHTML = "";
+        Plotly.newPlot(this.container, traces, layout);
     }
 }
 
-customElements.define("macc-widget", MACCWidget);
+// IMPORTANT — must match the manifest tag name:
+customElements.define("com-macc-widget-main", MACCWidget);
